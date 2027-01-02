@@ -55,12 +55,6 @@ CHANNELS_LAST_3D = memory_format("channels_last_3d")
 LEGACY_CONTIGUOUS_FORMAT = CONTIGUOUS_FORMAT
 _FORMAT_SEALED = True
 
-memory_format.contiguous_format = CONTIGUOUS_FORMAT
-memory_format.preserve_format = PRESERVE_FORMAT
-memory_format.channels_last = CHANNELS_LAST
-memory_format.channels_last_3d = CHANNELS_LAST_3D
-memory_format.legacy_contiguous_format = LEGACY_CONTIGUOUS_FORMAT
-
 _TO_NHWC = (0, 2, 3, 1)
 _FROM_NHWC = (0, 3, 1, 2)
 _TO_NDHWC = (0, 2, 3, 4, 1)

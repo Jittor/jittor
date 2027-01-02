@@ -24,8 +24,25 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
     from ...context import get_install_context
     from ...frontend import tensor_frontend
     from ...nested import _torch_register_leaf
+    from ...tensor_layout import memory_format as _MemoryFormat
     context = get_install_context(jt)
     owner = context.target_namespace
+    memory_format = kwargs.get("memory_format")
+    if memory_format is not None and type(memory_format) is not _MemoryFormat:
+        from ..compat_final_batch45 import validate_factory_memory_format
+        pos_args = [input]
+        if low is not None:
+            pos_args.append(low)
+        if high is not None:
+            pos_args.append(high)
+        err_kw = dict(kwargs)
+        if dtype is not None:
+            err_kw["dtype"] = dtype
+        if device is not None:
+            err_kw["device"] = device
+        if requires_grad:
+            err_kw["requires_grad"] = requires_grad
+        validate_factory_memory_format("randint_like", memory_format, args=pos_args, kwargs=err_kw)
     if low is None:
         if high is None:
             raise TypeError("randint_like() missing required argument 'high'")
@@ -107,6 +124,8 @@ def randint_like(input, low=None, high=None, dtype=None, device=None,
     with tensor_frontend(owner.Var, device=device,
                          like=None if device is not None else input):
         result = jt.randint(low, high, input.shape, target_name)
+        from ..factories import _format_constant_like
+        result = _format_constant_like(result, input, memory_format)
     if not requires_grad:
         result = result.detach()
     if requires_grad:

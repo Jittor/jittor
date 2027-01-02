@@ -34,7 +34,7 @@ from ..nested import _TorchSize, _torch_register_leaf
 from ..tensor_layout import (
     CHANNELS_LAST, CHANNELS_LAST_3D, CONTIGUOUS_FORMAT, PRESERVE_FORMAT,
     _is_contiguous_for_order, channels_last_3d_strides, channels_last_strides,
-    empty_channels_last, empty_channels_last_3d,
+    empty_channels_last, empty_channels_last_3d, memory_format as _MemoryFormat,
 )
 from ..fidelity import Fidelity, register_fidelity
 from ...diagnostics import EXPECTED, swallowed
@@ -322,6 +322,15 @@ def _validate_public_dtype(name, dtype, owner):
 
 def _validate_factory_contract(name, args, kwargs, owner):
     """Validate cheap public metadata before entering a native factory."""
+    if "memory_format" in kwargs and name in (
+        "empty", "empty_like", "zeros_like", "ones_like", "full_like", "rand_like", "randn_like",
+    ):
+        mf = kwargs["memory_format"]
+        if mf is not None and type(mf) is not _MemoryFormat:
+            from .compat_final_batch45 import validate_factory_memory_format
+            validate_factory_memory_format(name, mf, args=args, kwargs=kwargs)
+        elif name == "empty" and mf is PRESERVE_FORMAT:
+            raise RuntimeError("unsupported memory format Preserve")
     dtype = kwargs.get("dtype")
     dtype = _validate_public_dtype(name, dtype, owner)
     if dtype is not kwargs.get("dtype"):
@@ -2230,7 +2239,8 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
         from .compat_final_batch45 import resolve_empty_memory_format
         orig, _accepts_dtype = resolve_empty_memory_format(
             orig, _accepts_dtype, kwargs["memory_format"], CHANNELS_LAST, CHANNELS_LAST_3D,
-            CONTIGUOUS_FORMAT, PRESERVE_FORMAT, empty_channels_last, empty_channels_last_3d)
+            CONTIGUOUS_FORMAT, PRESERVE_FORMAT, empty_channels_last, empty_channels_last_3d,
+            args=args, kwargs=kwargs)
     _requires_grad = bool(kwargs.get("requires_grad", False))
     _pin_memory = bool(kwargs.get("pin_memory", False))
     _ctor_out = kwargs.get("out") if name in ("normal", "rand", "randn", "randperm") else None
@@ -2360,7 +2370,9 @@ def _constructor_adapter(name, orig, _accepts_dtype, *args, **kwargs):
     if (_cast_to is not None and
             _jittor_dtype_name(out.dtype) != _jittor_dtype_name(_cast_to)):
         out = out.cast(_cast_to)
-    if name in _FRESH_CONSTANT_LIKE and orig is _FRESH_CONSTANT_LIKE[name] and args:
+    if ((name in _FRESH_CONSTANT_LIKE and orig is _FRESH_CONSTANT_LIKE[name])
+            or (name in ("rand_like", "randn_like")
+                and orig is getattr(_native_creation, name, None))) and args:
         out = _format_constant_like(out, args[0], memory_format)
     if fresh_leaf or not (_requires_grad or input_requires_grad):
         # Internal allocation/cast nodes do not create public history for a
@@ -2666,6 +2678,8 @@ def _draw_from_generator(name, generator, args, kwargs):
         t = jt.bernoulli(src, generator=native)
     else:
         raise NotImplementedError("%s does not support an explicit native generator" % name)
+    if name in ("rand_like", "randn_like") and src is not None:
+        t = _format_constant_like(t, src, kwargs.get("memory_format"))
     if out is not None:
         return _write_factory_out(name, out, t, kwargs.get("requires_grad", False))
     if _creates_fresh_leaf(name, args, kwargs):

@@ -27,7 +27,13 @@ from ...grad import enable_grad, inference_mode, no_grad
 from ...nested import _NestedTensor, _NestedTensorBase, _StridedNestedTensor, _bind_nested_layouts, _rebuild_var_from_numpy, _TorchSize, _torch_prune_leaf_registry, _torch_register_leaf
 
 from ...tensor_state import get_tensor_state
-from ...tensor_layout import PRESERVE_FORMAT, memory_format
+from ...tensor_layout import (
+    CHANNELS_LAST,
+    CHANNELS_LAST_3D,
+    CONTIGUOUS_FORMAT,
+    PRESERVE_FORMAT,
+    memory_format,
+)
 
 from ..factories import _install_random_and_linspace, _is_meta_device_request, _set_use_cuda, _wrap_constructors
 
@@ -2379,10 +2385,10 @@ def install(ctx):
     g.sparse_bsr = _SPARSE_BSR_LAYOUT
     g.sparse_bsc = _SPARSE_BSC_LAYOUT
     g.jagged = _JAGGED_LAYOUT
-    g.contiguous_format = g.legacy_contiguous_format = memory_format.contiguous_format
-    g.preserve_format = memory_format.preserve_format
-    g.channels_last = memory_format.channels_last
-    g.channels_last_3d = memory_format.channels_last_3d
+    g.contiguous_format = g.legacy_contiguous_format = CONTIGUOUS_FORMAT
+    g.preserve_format = PRESERVE_FORMAT
+    g.channels_last = CHANNELS_LAST
+    g.channels_last_3d = CHANNELS_LAST_3D
     g.layout = layout
     g.memory_format = memory_format
 

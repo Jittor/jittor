@@ -1025,20 +1025,40 @@ def _shape_absolute_(self):
 
 
 def _shape_resize_(self, *size, memory_format=None):
+    from ...tensor_layout import (
+        CHANNELS_LAST,
+        CHANNELS_LAST_3D,
+        CONTIGUOUS_FORMAT,
+        PRESERVE_FORMAT,
+        channels_last_3d_strides,
+        channels_last_strides,
+        contiguous_strides,
+        memory_format as _MemoryFormat,
+    )
     if len(size) == 1 and isinstance(size[0], (tuple, list, jt.NanoVector)):
         target_shape = tuple(int(s) for s in size[0])
     else:
         target_shape = tuple(int(s) for s in size)
-    fmt = None if memory_format is None else str(memory_format).replace("torch.", "")
-    if fmt == "channels_last" and len(target_shape) != 4:
+    if memory_format is not None and type(memory_format) is not _MemoryFormat:
+        raise TypeError(
+            f"resize_(): argument 'memory_format' must be torch.memory_format, not {type(memory_format).__name__}"
+        )
+    if memory_format is PRESERVE_FORMAT:
+        raise RuntimeError("Unsupported memory formatPreserve")
+    if memory_format is CHANNELS_LAST and len(target_shape) != 4:
         raise RuntimeError("required rank 4 tensor to use channels_last format")
-    if fmt == "channels_last_3d" and len(target_shape) != 5:
+    if memory_format is CHANNELS_LAST_3D and len(target_shape) != 5:
         raise RuntimeError("required rank 5 tensor to use channels_last_3d format")
     cur_shape = tuple(int(s) for s in self.shape)
     if cur_shape == target_shape:
-        if fmt not in ("channels_last", "channels_last_3d"):
+        if memory_format is None:
             return self
-        if self.is_contiguous(memory_format=memory_format):
+        cur_strides = tuple(int(s) for s in self._storage_strides())
+        if memory_format is CONTIGUOUS_FORMAT and cur_strides == contiguous_strides(target_shape):
+            return self
+        if memory_format is CHANNELS_LAST and cur_strides == channels_last_strides(target_shape):
+            return self
+        if memory_format is CHANNELS_LAST_3D and cur_strides == channels_last_3d_strides(target_shape):
             return self
     old_n = int(self.numel())
     new_n = 1
@@ -1051,7 +1071,6 @@ def _shape_resize_(self, *size, memory_format=None):
     def _raw_flat_storage(tensor):
         if tensor._storage_is_contiguous():
             return jt.Var.copy(tensor).reshape((-1,))
-        from ...tensor_layout import CHANNELS_LAST, CHANNELS_LAST_3D
         if tensor.ndim == 4 and tensor.is_contiguous(memory_format=CHANNELS_LAST):
             return jt.Var.copy(tensor._storage_permute((0, 2, 3, 1))).reshape((-1,))
         if tensor.ndim == 5 and tensor.is_contiguous(memory_format=CHANNELS_LAST_3D):
@@ -1059,22 +1078,22 @@ def _shape_resize_(self, *size, memory_format=None):
         return jt.Var.copy(tensor.contiguous()).reshape((-1,))
 
     def _apply_format(flat_buf):
-        if fmt == "channels_last":
+        if memory_format is CHANNELS_LAST:
             nhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[1])
             return flat_buf.reshape(nhwc)._storage_permute((0, 3, 1, 2))
-        if fmt == "channels_last_3d":
+        if memory_format is CHANNELS_LAST_3D:
             ndhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[4], target_shape[1])
             return flat_buf.reshape(ndhwc)._storage_permute((0, 4, 1, 2, 3))
         return flat_buf.reshape(target_shape)
 
     def _bind_layout_view(target_var, sliced):
-        if fmt == "channels_last":
+        if memory_format is CHANNELS_LAST:
             nhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[1])
             base_nhwc = sliced.reshape(nhwc)
             new_view = base_nhwc._storage_permute((0, 3, 1, 2))
             target_var._rebind_detached(new_view)
             target_var._set_transpose_view_of(base_nhwc, (0, 3, 1, 2))
-        elif fmt == "channels_last_3d":
+        elif memory_format is CHANNELS_LAST_3D:
             ndhwc = (target_shape[0], target_shape[2], target_shape[3], target_shape[4], target_shape[1])
             base_ndhwc = sliced.reshape(ndhwc)
             new_view = base_ndhwc._storage_permute((0, 4, 1, 2, 3))
@@ -1167,7 +1186,9 @@ def _shape_resize_(self, *size, memory_format=None):
                     if hasattr(self, "_jittor_torch_meta_layout"):
                         del self._jittor_torch_meta_layout
                     return self
-        if new_n == old_n and fmt not in ("channels_last", "channels_last_3d"):
+        if (new_n == old_n
+                and memory_format not in (CHANNELS_LAST, CHANNELS_LAST_3D)
+                and tuple(int(s) for s in self._storage_strides()) == contiguous_strides(cur_shape)):
             self.assign(self.reshape(target_shape))
             if hasattr(self, "_jittor_torch_meta_layout"):
                 del self._jittor_torch_meta_layout
