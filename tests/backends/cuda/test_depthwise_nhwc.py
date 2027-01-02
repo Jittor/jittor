@@ -170,3 +170,127 @@ def test_stencil_handles_an_unaligned_device_pointer():
     expected = reference(x, weight, None, (1, 1), (1, 1)).transpose(0, 2, 3, 1)
     np.testing.assert_allclose(actual.numpy(), expected, rtol=2e-5, atol=3e-6)
     assert actual.location() == 'device'
+
+
+@jt.flag_scope(backend_fallback='error', amp_reg=0,
+               float32_cudnn_precision='highest', cuda_allow_cudnn_tf32=0)
+def test_eval_preserves_trainable_weight_contiguity_and_refreshes_after_update():
+    """Eval-mode channels-last depthwise conv must not mutate trainable weights
+    to non-contiguous KHWC storage (which breaks fused_adamw on resumed training),
+    and must refresh its cached KHWC copy after in-place weight updates."""
+    rng = np.random.default_rng(211)
+    x = rng.normal(size=(2, 64, 16, 16)).astype('float32')
+    w0 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    w1 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    _, values = channels_last(x)
+    filt = jt.array(w0).start_grad()
+    filt.sync()
+    assert filt._storage_is_contiguous()
+    ptr_before = int(filt._mem_ptr_now)
+
+    with jt.no_grad():
+        y0 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+        # Repeat call hits the version-guarded KHWC copy cache without mutating filt.
+        y0b = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0b.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+
+    assert filt._storage_is_contiguous(), "eval depthwise conv mutated trainable weight to non-contiguous!"
+    assert int(filt._mem_ptr_now) == ptr_before
+
+    # Simulate an in-place optimizer weight update and confirm next eval sees updated weights.
+    with jt.no_grad():
+        filt._copy_into(jt.array(w1).stop_grad().sync(), False)
+        y1 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y1.numpy(), reference(x, w1, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+    assert filt._storage_is_contiguous()
+
+
+@jt.flag_scope(backend_fallback='error', amp_reg=0,
+               float32_cudnn_precision='highest', cuda_allow_cudnn_tf32=0)
+def test_eval_preserves_externally_observed_frozen_weight():
+    """Frozen depthwise weights whose device pointer was observed (e.g. via
+    data_ptr()) must also keep their contiguous storage instead of being
+    relocated in place to KHWC."""
+    rng = np.random.default_rng(212)
+    x = rng.normal(size=(2, 64, 16, 16)).astype('float32')
+    w0 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    _, values = channels_last(x)
+    filt = jt.array(w0).stop_grad()
+    filt.sync()
+    ptr_before = int(filt._storage_address)
+    assert not filt._host_cache_version()
+
+    with jt.no_grad():
+        y0 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+
+    assert filt._storage_is_contiguous()
+    assert int(filt._storage_address) == ptr_before
+    assert "_jt_dw_khwc" not in filt.__dict__
+
+
+@jt.flag_scope(backend_fallback='error', amp_reg=0,
+               float32_cudnn_precision='highest', cuda_allow_cudnn_tf32=0)
+def test_capture_and_keep_graph_bypass_trainable_weight_copy_cache():
+    """A prior eager eval KHWC copy cache must not bind a detached buffer into
+    keep_graph=1, StepCapture, or CUDA graph capture, so subsequent in-place
+    updates to trainable weights remain visible."""
+    from unittest import mock
+    from jittor.backends.cuda.kernels.nn.depthwise_nhwc_cuda import _depthwise_weight_khwc
+    from jittor._runtime.step_capture import StepCapture
+
+    rng = np.random.default_rng(213)
+    x = rng.normal(size=(2, 64, 16, 16)).astype('float32')
+    w0 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    w1 = rng.normal(0, .2, size=(64, 1, 7, 7)).astype('float32')
+    _, values = channels_last(x)
+    filt = jt.array(w0).start_grad()
+    filt.sync()
+
+    # 1. Populate the eager eval ("copy", ver, dense) cache first.
+    with jt.no_grad():
+        y0 = jt.nn.conv2d(values, filt, None, (1, 1), (3, 3), groups=64)
+        np.testing.assert_allclose(y0.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                   rtol=2e-5, atol=3e-6)
+    assert filt.__dict__.get("_jt_dw_khwc", (None,))[0] == "copy"
+
+    # 2. keep_graph=1 must bypass the detached copy cache and bind filt directly.
+    with jt.flag_scope(keep_graph=1), jt.no_grad():
+        w_kg, is_khwc = _depthwise_weight_khwc(filt)
+        assert not is_khwc
+        assert w_kg.var_ptr == filt.var_ptr
+
+    # 3. graph_capture_active() must bypass both cache hits and cache insertion.
+    cold = jt.array(w0).start_grad()
+    cold.sync()
+    with mock.patch.object(jt.core, "graph_capture_active", return_value=True), jt.no_grad():
+        w_cap, is_khwc_cap = _depthwise_weight_khwc(filt)
+        assert not is_khwc_cap
+        assert w_cap.var_ptr == filt.var_ptr
+        w_cold, is_khwc_cold = _depthwise_weight_khwc(cold)
+        assert not is_khwc_cold
+        assert w_cold.var_ptr == cold.var_ptr
+        assert "_jt_dw_khwc" not in cold.__dict__
+
+    # 4. StepCapture replay after an in-place weight update must read w1, not stale w0.
+    def step(inp):
+        return jt.nn.conv2d(inp, filt, None, (1, 1), (3, 3), groups=64)
+
+    cap = StepCapture(step, record=True, _record_delay=0)
+    try:
+        with jt.no_grad():
+            for _ in range(3):
+                out0 = cap(values)
+            np.testing.assert_allclose(out0.numpy(), reference(x, w0, None, (1, 1), (3, 3)),
+                                       rtol=2e-5, atol=3e-6)
+            filt._copy_into(jt.array(w1).stop_grad().sync(), False)
+            out1 = cap(values)
+            np.testing.assert_allclose(out1.numpy(), reference(x, w1, None, (1, 1), (3, 3)),
+                                       rtol=2e-5, atol=3e-6)
+    finally:
+        cap.invalidate()
