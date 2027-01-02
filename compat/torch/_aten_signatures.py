@@ -7,6 +7,7 @@ Group identical signatures, preserving packet declaration order. Operators
 without explicit overload support retain only their real default schema.
 """
 
+from ._aten_nn_kernels import register_signatures as _register_nn
 from ._aten_signatures_rz import register as _register_rz
 
 SIGNATURES = {}
@@ -762,3 +763,4 @@ _ops("prod", "default dim_int int_out",
 _ops("promote_types", "", default='ScalarType type1, ScalarType type2')
 
 _register_rz(_ops)
+_register_nn(_ops)

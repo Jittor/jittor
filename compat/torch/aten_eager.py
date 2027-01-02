@@ -360,6 +360,7 @@ _NATIVE_OUTPUTS = {
     "native_layer_norm": ("out0", "out1", "out2"),
     "native_batch_norm": ("out", "save_mean", "save_invstd"),
     "native_dropout": ("out0", "out1"),
+    "max_pool2d_with_indices": ("out", "indices"),
 }
 _SCALAR_OPS = {
     "add": operator.add, "sub": operator.sub, "mul": operator.mul,
@@ -487,6 +488,9 @@ def aten_eager_call(torch_mod, name, function, args, kwargs, overload="default")
 
 
 def _aten_result(torch_mod, name, function, args, kwargs, overload):
+    from ._aten_nn_kernels import ATEN_NN_KERNEL_NAMES, call_aten_nn_kernel
+    if name in ATEN_NN_KERNEL_NAMES:
+        return call_aten_nn_kernel(torch_mod, name, args, kwargs, overload=overload)
     if name == "save":
         raise RuntimeError("aten::save() cannot convert a Python value to type 't'")
     if name == "tensor":

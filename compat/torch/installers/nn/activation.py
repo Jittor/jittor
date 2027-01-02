@@ -10,6 +10,12 @@ def leaky_relu(input, negative_slope=0.01, inplace=False):
     from .functional import _check_activation_input, _leaky_relu_
     if inplace:
         return _leaky_relu_(input, negative_slope)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        args = (input,) if negative_slope == 0.01 else (input, negative_slope)
+        handled, result = dispatch_nn_aten("leaky_relu", args)
+        if handled:
+            return result
     _check_activation_input(input, "leaky_relu")
     return jt.nn.leaky_relu(input, scale=negative_slope)
 
@@ -18,13 +24,18 @@ def elu(input, alpha=1.0, inplace=False):
     from .functional import _check_activation_input, _elu_
     if inplace:
         return _elu_(input, alpha)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten("elu", (input, alpha))
+        if handled:
+            return result
     _check_activation_input(input, "elu")
     return jt.nn.elu(input, alpha)
 
 
 def relu6(input, inplace=False):
     from .functional import _hardtanh
-    return _hardtanh(input, 0., 6., inplace)
+    return _hardtanh(input, 0, 6, inplace)
 
 
 def _unary(input, inplace, function):
@@ -65,14 +76,38 @@ def silu(input, inplace=False):
 
 
 def mish(input, inplace=False):
+    inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten(
+            "mish_" if inplace else "mish", (input,), inplace_target=input if inplace else None,
+        )
+        if handled:
+            return result
     return _unary(input, inplace, jt.nn.mish)
 
 
 def hardswish(input, inplace=False):
+    inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten(
+            "hardswish_" if inplace else "hardswish", (input,), inplace_target=input if inplace else None,
+        )
+        if handled:
+            return result
     return _unary(input, inplace, jt.nn.hardswish)
 
 
 def hardsigmoid(input, inplace=False):
+    inplace = bool(inplace)
+    if _active_threads and any_torch_dispatch_mode_on_stack():
+        from ..._aten_nn_kernels import dispatch_nn_aten
+        handled, result = dispatch_nn_aten(
+            "hardsigmoid_" if inplace else "hardsigmoid", (input,), inplace_target=input if inplace else None,
+        )
+        if handled:
+            return result
     return _unary(input, inplace, jt.nn.hardsigmoid)
 
 
@@ -196,5 +231,30 @@ class Threshold(_Activation):
         return f"threshold={self.threshold}, value={self.value}{inplace_str}"
 
 
+class Tanh(jt.Module):
+    def execute(self, input):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.tanh(input)
+
+
+class Sigmoid(jt.Module):
+    def execute(self, input):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.sigmoid(input)
+
+
+class GELU(jt.Module):
+    def __init__(self, approximate="none"):
+        super().__init__()
+        self.approximate = approximate
+
+    def execute(self, input):
+        functional = get_install_context(jt).target_namespace.nn.functional
+        return functional.gelu(input, approximate=self.approximate)
+
+    def extra_repr(self):
+        return f"approximate={self.approximate!r}"
+
+
 ACTIVATION_CLASSES = (ReLU, ReLU6, SiLU, Mish, Hardswish, Hardsigmoid,
-                      LeakyReLU, ELU, RReLU, Threshold)
+                      LeakyReLU, ELU, RReLU, Threshold, Tanh, Sigmoid, GELU)

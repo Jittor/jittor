@@ -1,6 +1,7 @@
 """ATen eager fallback dispatch and proxy classes for torch.library."""
 import jittor as jt
 
+from ._aten_nn_kernels import ATEN_NN_KERNEL_NAMES
 from ._aten_signatures import CPU_KERNELS, SIGNATURES
 from ._aten_schema import bind_eager, select_overload
 from ._library_dispatch import (
@@ -113,6 +114,8 @@ def _resolve_aten_eager_locked(torch_module, name):
         return ("func", torch_module, _lift_fresh)
     if name not in SIGNATURES:
         return None
+    if name in ATEN_NN_KERNEL_NAMES:
+        return ("special", torch_module, None)
     if name in _ATEN_SPECIAL_OPS or name in _ATEN_FUNCTIONAL_OPS:
         fn = None
         if name == "select":
@@ -519,3 +522,57 @@ class _AtenOpProxy:
 
     def __repr__(self):
         return "torch.ops.aten.%s" % object.__getattribute__(self, "_name")
+
+
+def _resolve_aten_call(name, args, kwargs):
+    """Translate Python arguments only when there is a callback to receive them."""
+    import jittor as jt
+    from .tensor_state import compatibility_owner
+
+    torch = compatibility_owner(jt)
+    kwargs = dict(kwargs)
+    name = {"multiply": "mul", "subtract": "sub", "divide": "div",
+            "true_divide": "div"}.get(name, name)
+    if not args and "input" in kwargs:
+        args = (kwargs.pop("input"),)
+    if "keepdims" in kwargs:
+        keepdims_val = kwargs.pop("keepdims")
+        if "keepdim" not in kwargs and keepdims_val is not None:
+            kwargs["keepdim"] = bool(keepdims_val)
+    if name in ("add", "sub", "mul", "div", "matmul"):
+        if len(args) == 1 and "other" in kwargs:
+            args += (kwargs.pop("other"),)
+        if len(args) == 2 and name == "matmul":
+            ranks = (args[0].ndim, args[1].ndim)
+            name = {(2, 2): "mm", (1, 1): "dot", (2, 1): "mv",
+                    (3, 3): "bmm"}.get(ranks, name)
+        elif name in ("add", "mul") and len(args) == 2 and not isinstance(args[0], jt.Var):
+            args = args[::-1]
+    elif name in ("sum", "mean"):
+        for alias in ("dims", "axis"):
+            if alias in kwargs and "dim" not in kwargs:
+                kwargs["dim"] = kwargs.pop(alias)
+        if len(args) > 1 or "dim" in kwargs or "keepdim" in kwargs:
+            dim = args[1] if len(args) > 1 else kwargs.pop("dim", None)
+            keep = bool(args[2] if len(args) > 2 else kwargs.pop("keepdim", False))
+            if isinstance(dim, int):
+                dim = [dim]
+            elif isinstance(dim, tuple):
+                dim = list(dim)
+            args = (args[0], dim, True) if keep else (args[0], dim)
+    elif name in ("cat", "stack"):
+        values = args[0] if args else kwargs.pop("tensors")
+        dim = args[1] if len(args) > 1 else kwargs.pop("dim", kwargs.pop("axis", 0))
+        args = (list(values), dim) if dim else (list(values),)
+    elif name in ("view", "reshape", "permute", "expand") and len(args) > 1:
+        shape = args[1] if isinstance(args[1], (tuple, list)) else args[1:]
+        args = (args[0], list(shape))
+
+    if name in ("add", "sub", "mul", "div"):
+        overload = "out" if kwargs.get("out") is not None else "Tensor"
+        if name == "div" and "rounding_mode" in kwargs:
+            overload += "_mode"
+    else:
+        overload = _select_aten_packet_overload(name, None, None, args, kwargs)
+    aten_op = getattr(getattr(torch.ops.aten, name), overload)
+    return aten_op, args, kwargs
