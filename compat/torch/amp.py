@@ -444,11 +444,11 @@ class autocast:
         return self._cache_enabled
 
     def __enter__(self):
+        if getattr(self, "_dtype_was_string", False):
+            raise TypeError("autocast(): argument 'dtype' must be torch.dtype, not str")
         self._saved.append((autocast_is_enabled(self.device),
                             autocast_configured_dtype(self.device),
                             autocast_cache_enabled()))
-        if getattr(self, "_dtype_was_string", False):
-            raise TypeError("autocast(): argument 'dtype' must be torch.dtype, not str")
         _set_dtype(self.device, self.fast_dtype)
         _set_enabled(self.device, self._enabled)
         autocast_increment_nesting()
@@ -468,9 +468,14 @@ class autocast:
 
     def _fresh(self):
         """An equivalent region that shares no entry state with this one."""
-        return autocast(self.device, dtype=self.fast_dtype,
-                        enabled=self._enabled,
-                        cache_enabled=self._cache_enabled)
+        clone = type(self).__new__(type(self))
+        clone.device = self.device
+        clone._enabled = self._enabled
+        clone.fast_dtype = self.fast_dtype
+        clone._cache_enabled = self._cache_enabled
+        clone._dtype_was_string = getattr(self, "_dtype_was_string", False)
+        clone._saved = []
+        return clone
 
     def __call__(self, func):
         return autocast_decorator(self, func)
@@ -516,10 +521,6 @@ class _DeviceAutocast(autocast):
         if dtype is None:
             self.fast_dtype = configured
             self._dtype_was_string = False
-
-    def _fresh(self):
-        return type(self)(enabled=self._enabled, dtype=self.fast_dtype,
-                          cache_enabled=self._cache_enabled)
 
 
 class _CudaAutocast(_DeviceAutocast):
