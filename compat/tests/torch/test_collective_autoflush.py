@@ -242,6 +242,88 @@ finally:
 '''
         _run_2gpu_script(script, timeout=90.0)
 
+    @unittest.skipUnless(_nccl_2gpu_available(), "2 CUDA GPUs required")
+    def test_fetch_op_does_not_bridge_or_widen_pending_collectives(self):
+        script = r'''
+import os
+import jittor as jt
+import torch
+
+rank = int(os.environ["RANK"])
+world_size = int(os.environ["WORLD_SIZE"])
+jt.flags.use_cuda = 1
+torch.cuda.set_device(rank)
+if not torch.distributed.is_initialized():
+    torch.distributed.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+
+try:
+    with jt.flag_scope(lazy_execution=1, auto_flush_ops=16, auto_flush_bytes=0):
+        # Case A: Shared unfinished Var `x` has BOTH a queued FetchOp (`NodeFlags::_fetch`)
+        # AND an older pending collective consumer `c_shared`. A rank-0-only weak_sync
+        # readout (`flag.item()`) must NOT pull `c_shared` via `x._outputs`.
+        a = jt.full((32, 32), float(rank + 1), dtype="float32")
+        b = jt.full((32, 32), 2.0, dtype="float32")
+        x = a + b
+        fetched_x = []
+        jt.fetch(x, lambda arr: fetched_x.append(float(arr.mean())))
+        c_shared = jt.distributed.all_reduce(x, op="sum")
+        c_other = jt.distributed.all_reduce(
+            jt.full((32, 32), float(rank + 10), dtype="float32") + 1.0, op="sum"
+        )
+
+        if rank == 0:
+            flag = (x.sum() > 0)
+            assert bool(flag.item()) is True
+
+        # Now both ranks explicitly sync in identical order (`c_other` then `c_shared`).
+        # If rank 0 had launched `c_shared` during `flag.item()`, rank 0's `c_shared` (3.0)
+        # would match rank 1's `c_other` (12.0) and corrupt the result to 15.0!
+        v_other = float(c_other.mean().item())
+        v_shared = float(c_shared.mean().item())
+        assert abs(v_other - 23.0) < 1e-4, f"unexpected c_other={v_other}"
+        assert abs(v_shared - 7.0) < 1e-4, f"unexpected c_shared={v_shared}"
+        jt.sync_all(True)
+        assert fetched_x and abs(fetched_x[0] - float(rank + 3)) < 1e-4
+
+        # Case B: Multi-var FetchOp `jt.fetch([x2, c_linked], cb)` bridges non-collective
+        # `x2` to pending collective `c_linked`. A rank-0-only flush or auto_flush on
+        # downstream `y2 = matmul(x2, w)` must see the FetchOp bridge and skip it.
+        x2 = jt.full((32, 32), float(rank + 5), dtype="float32") + 1.0
+        c_linked = jt.distributed.all_reduce(
+            jt.full((32, 32), float(rank + 20), dtype="float32") + 1.0, op="sum"
+        )
+        c_first = jt.distributed.all_reduce(
+            jt.full((32, 32), float(rank + 30), dtype="float32") + 1.0, op="sum"
+        )
+        fetched_pair = []
+        jt.fetch(
+            x2,
+            c_linked,
+            lambda a_arr, b_arr: fetched_pair.append((float(a_arr.mean()), float(b_arr.mean()))),
+        )
+        w = jt.ones((32, 32), dtype="float32")
+        y2 = jt.matmul(x2, w)
+
+        if rank == 0:
+            # Must skip `y2` because collecting `y2` -> `x2` -> FetchOp -> `c_linked`!
+            jt.core._flush_pending_non_kept()
+            jt.core._flush_at_module_boundary()
+            u = (jt.ones((4, 4), dtype="float32").sum() > 0)
+            assert bool(u.item()) is True
+
+        v_first = float(c_first.mean().item())
+        v_linked = float(c_linked.mean().item())
+        v_y2 = float(y2.mean().item())
+        assert abs(v_first - 63.0) < 1e-4, f"unexpected c_first={v_first}"
+        assert abs(v_linked - 43.0) < 1e-4, f"unexpected c_linked={v_linked}"
+        assert abs(v_y2 - float((rank + 6) * 32)) < 1e-4, f"unexpected y2={v_y2}"
+        jt.sync_all(True)
+        assert fetched_pair and abs(fetched_pair[0][1] - 43.0) < 1e-4
+finally:
+    torch.distributed.destroy_process_group()
+'''
+        _run_2gpu_script(script, timeout=90.0)
+
 
 if __name__ == "__main__":
     unittest.main()

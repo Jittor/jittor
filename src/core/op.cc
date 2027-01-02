@@ -1088,7 +1088,7 @@ void Op::init() {
             && !_inputs.empty() && !_outputs.empty()) {
         try_eager_dispatch_cuda_other_op(this);
     }
-    if (PREDICT_BRANCH_NOT_TAKEN(!metadata_only && !is_finished() && is_collective())
+    if (PREDICT_BRANCH_NOT_TAKEN(!output_meta && !is_finished() && is_collective())
             && !(init_tracking_flags & kTrackedPendingCollective)) {
         init_tracking_flags |= kTrackedPendingCollective;
         g_pending_collective_ops.fetch_add(1, std::memory_order_acq_rel);

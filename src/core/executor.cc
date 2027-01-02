@@ -76,8 +76,9 @@ struct PendingSubmissionScope {
     ~PendingSubmissionScope() { pipeline.flush_active = false; }
 };
 
-// Memoized DAG query over unfinished ancestors to detect whether executing
-// `root` would pull in an unfinished collective op (NCCL/HCCL/MPI).
+// Memoized DAG query over unfinished ancestors (plus pending FetchOp bridges)
+// to detect whether executing `root` would pull in an unfinished collective op
+// (NCCL/HCCL/MPI).
 // Caller must hold `graph_mutation_mutex()` while calling `depends_on_collective`.
 class CollectiveDependencyCache {
 public:
@@ -88,7 +89,7 @@ public:
 
         SmallVector<Frame, 32> stack;
         state_[root] = kVisiting;
-        stack.push_back({root, 0});
+        stack.push_back({root, 0, 0, false});
 
         while (!stack.empty()) {
             Frame& top = stack.back();
@@ -103,9 +104,7 @@ public:
                     return true;
                 }
                 if (op->flag(OpFlags::_no_input_storage)) {
-                    state_[cur] = kClean;
-                    stack.pop_back();
-                    continue;
+                    top.next_input = cur->_inputs.size();
                 }
             }
             if (top.next_input < cur->_inputs.size()) {
@@ -117,22 +116,57 @@ public:
                         propagate_found(stack);
                         return true;
                     }
+                    if (sit->second == kVisiting)
+                        top.saw_visiting = true;
                     continue;
                 }
                 state_[src] = kVisiting;
-                stack.push_back({src, 0});
+                stack.push_back({src, 0, 0, false});
+                continue;
+            }
+            // Mirror `build_exec_plan`: a Var with a queued FetchOp pulls that
+            // FetchOp (and all of the FetchOp's other inputs, which may include
+            // a pending collective) into any batch that collects this Var.
+            if (PREDICT_BRANCH_NOT_TAKEN(cur->flags.get(NodeFlags::_fetch))
+                    && top.next_fetch_output < cur->_outputs.size()) {
+                Node* dst = cur->_outputs[top.next_fetch_output++].node;
+                if (!dst || dst->is_finished()
+                        || !dst->flags.get(NodeFlags::_fetch)
+                        || !dst->liveness.pending.active())
+                    continue;
+                auto sit = state_.find(dst);
+                if (sit != state_.end()) {
+                    if (sit->second == kHasCollective) {
+                        propagate_found(stack);
+                        return true;
+                    }
+                    if (sit->second == kVisiting)
+                        top.saw_visiting = true;
+                    continue;
+                }
+                state_[dst] = kVisiting;
+                stack.push_back({dst, 0, 0, false});
+                continue;
+            }
+            const bool saw_visiting = top.saw_visiting;
+            stack.pop_back();
+            if (saw_visiting) {
+                state_.erase(cur);
+                if (!stack.empty())
+                    stack.back().saw_visiting = true;
             } else {
                 state_[cur] = kClean;
-                stack.pop_back();
             }
         }
-        return state_[root] == kHasCollective;
+        return false;
     }
 
 private:
     struct Frame {
         Node* node;
         size_t next_input;
+        size_t next_fetch_output;
+        bool saw_visiting;
     };
     static constexpr uint8_t kVisiting = 1;
     static constexpr uint8_t kClean = 2;

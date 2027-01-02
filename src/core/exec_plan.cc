@@ -1891,14 +1891,15 @@ void build_exec_plan(vector<Var*>& vars, bool weak_sync, ExecPlan& plan,
                     }
                 }
             }
-            if ((weak_sync && !has_pending_collective_ops()) || node->flags.get(NodeFlags::_fetch)) {
+            const bool allow_weak_outputs = weak_sync && !has_pending_collective_ops();
+            if (allow_weak_outputs || node->flags.get(NodeFlags::_fetch)) {
                 for (auto& n : node->_outputs) {
                     Node* dst = n.node;
                     if (dst->is_var() ? dst->var()->is_meta : dst->op()->is_meta()) continue;
                     if (!batch_epoch->marked(dst) &&
                         dst->liveness.pending.active() &&
                         !dst->is_finished() && !is_boundary(dst) &&
-                        (dst->id <= max_id ||
+                        ((allow_weak_outputs && dst->id <= max_id) ||
                             dst->flags.get(NodeFlags::_fetch))) {
                         batch_epoch->mark(dst);
                         need_opt += has_gopt(dst);
